@@ -2,10 +2,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <unordered_set>
 #include <string>
 #include <vector>
 
 #include "error.h"
+#include "utf8.h"
 
 namespace cohere_transcribe {
 
@@ -79,6 +82,8 @@ std::vector<TensorSpec> tensors(const ModelFile & m) {
     const std::vector<std::string> tokens = m.str_array(p + "tokenizer.tokens");
     require(tokens.size() == (size_t) vocab, m, "cohere-transcribe.tokenizer.tokens does not have a token for each of the vocabulary");
     token_ids(m, p + "tokenizer.special_ids", tokens.size());
+    m.str_array(p + "tokenizer.merges");
+    m.u8_array(p + "tokenizer.charsmap");
     const size_t languages = m.str_array("general.languages").size();
     require(!token_ids(m, p + "prompt.prefix_ids", tokens.size()).empty(), m, "cohere-transcribe.prompt.prefix_ids is empty");
     require(token_ids(m, p + "prompt.language_ids", tokens.size()).size() == languages, m,
@@ -99,13 +104,21 @@ std::vector<TensorSpec> tensors(const ModelFile & m) {
     const int timestamp_layer = m.size(p + "alignment.word_timestamp_layer"), boundary_layer = m.size(p + "alignment.word_boundary_layer");
     require(timestamp_layer < layers && boundary_layer < layers, m, "an alignment head reads a layer the encoder does not have");
     const int align_kernel = m.size(p + "alignment.kernel_size");
+    require(align_kernel % 2 == 1, m, "cohere-transcribe.alignment.kernel_size is not odd");
+    const float align_eps = m.f32(p + "alignment.norm_eps");
+    require(align_eps >= 0 && std::isfinite(align_eps), m, "cohere-transcribe.alignment.norm_eps is out of range");
     const size_t blocks = m.i32_array(p + "alignment.dilations").size();
     m.size(p + "alignment.window_frames");
-    m.f32(p + "alignment.penalty");
+    const double penalty = m.f64(p + "alignment.penalty");
+    require(penalty >= 0 && std::isfinite(penalty), m, "cohere-transcribe.alignment.penalty is out of range");
     m.size(p + "alignment.min_duration_frames");
     const std::vector<std::string> align_tokens = m.str_array(p + "alignment.tokenizer.tokens");
     m.str_array(p + "alignment.tokenizer.merges");
-    m.str(p + "alignment.tokenizer.normalizer");
+    m.u8_array(p + "alignment.tokenizer.charsmap");
+    require(std::count(align_tokens.begin(), align_tokens.end(), "\u2581") == 1, m,
+            "cohere-transcribe.alignment.tokenizer.tokens does not hold the blank \"\u2581\" once");
+    m.str_array(p + "segment.separators");
+    m.str_array(p + "segment.breaks");
 
     // The subsampling's channels and the alignment heads' width have no key: they are the widths of one tensor each,
     // which the others are checked against.
@@ -167,11 +180,80 @@ std::vector<TensorSpec> tensors(const ModelFile & m) {
     return t;
 }
 
+/** The bytes of base64 text, which the JSON of layout 1 holds the character map in; other text throws. */
+std::vector<uint8_t> base64(const std::string & text, const ModelFile & m) {
+    std::vector<uint8_t> out;
+    uint32_t bits = 0;
+    int count = 0;
+    size_t i = 0;
+    for (; i < text.size() && text[i] != '='; i++) {
+        const char c = text[i];
+        const char * table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        const char * at = c ? std::strchr(table, c) : nullptr;
+        require(at != nullptr, m, "cohere-transcribe.alignment.tokenizer.normalizer holds a character map that is not base64");
+        bits = (bits << 6) | (uint32_t) (at - table);
+        count += 6;
+        if (count >= 8) {
+            count -= 8;
+            out.push_back((uint8_t) (bits >> count));
+        }
+    }
+    require(text.size() % 4 == 0 && text.size() - i <= 2 && text.find_first_not_of('=', i) == std::string::npos, m,
+            "cohere-transcribe.alignment.tokenizer.normalizer holds a character map that is not base64");
+    return out;
+}
+
+/**
+ * Brings layout 1, the one before, up: layout 2 adds the main tokenizer's merges and character map, holds the alignment
+ * tokenizer's character map in place of the JSON of its normalizer, holds the word boundary penalty in float64, as the
+ * official code computes with it, and adds the eps of the word boundary head's GroupNorms and the marks that end a
+ * segment. Layout 1's converter took the two checkpoints of Cohere Transcribe 2.0, whose values these are: the merges
+ * of each token's two pieces, in the order of the token's id and then of the left piece's length in code points; one
+ * character map for both tokenizers, in the normalizer whose JSON layout 1 holds; the penalty of 0.05; the default eps
+ * of torch's GroupNorm; and NeMo's default segment separators and the breaks of languages written without spaces.
+ */
+void upgrade(ModelFile & m) {
+    const std::string p = "cohere-transcribe.";
+    const std::string name = m.str("general.name");
+    require(name == "cohere-transcribe-2.0" || name == "cohere-transcribe-2.0-nano", m,
+            "it is a file of layout 1 of another model than cohere-transcribe-2.0 and cohere-transcribe-2.0-nano");
+    const std::string json = m.str(p + "alignment.tokenizer.normalizer");
+    const std::string before =
+        R"json({"type": "Sequence", "normalizers": [{"type": "Replace", "pattern": {"Regex": "[\\s\\x{1C}-\\x{1F}]+"}, "content": " "}, {"type": "Replace", "pattern": {"Regex": "(?<=[\\p{Nd}\\p{No}])\\x{066B}(?=[\\p{Nd}\\p{No}])"}, "content": "."}, {"type": "Replace", "pattern": {"Regex": "[[\\p{C}\\p{P}\\p{S}]&&[^.]]|\\.(?![\\p{Nd}\\p{No}])|(?<![\\p{Nd}\\p{No}])\\."}, "content": ""}, {"type": "Strip", "strip_left": true, "strip_right": true}, {"type": "Precompiled", "precompiled_charsmap": ")json";
+    const std::string after = "\"}, {\"type\": \"Prepend\", \"prepend\": \"\u2581\"}, {\"type\": \"Replace\", \"pattern\": {\"String\": \" \"}, \"content\": \"\u2581\"}]}";
+    require(json.size() > before.size() + after.size() && json.compare(0, before.size(), before) == 0 &&
+                json.compare(json.size() - after.size(), after.size(), after) == 0,
+            m, "cohere-transcribe.alignment.tokenizer.normalizer is not the normalizer this reader runs");
+    const std::vector<uint8_t> charsmap = base64(json.substr(before.size(), json.size() - before.size() - after.size()), m);
+    m.upgrade_u8_array(p + "tokenizer.charsmap", charsmap);
+    m.upgrade_u8_array(p + "alignment.tokenizer.charsmap", charsmap);
+
+    const std::vector<std::string> tokens = m.str_array(p + "tokenizer.tokens");
+    std::unordered_set<std::string> pieces(tokens.begin(), tokens.end());
+    std::vector<std::string> merges;
+    for (const std::string & token : tokens) {
+        const std::vector<uint32_t> cps = decode_utf8(token).value_or(std::vector<uint32_t>{});
+        for (size_t i = 1; i < cps.size(); i++) {
+            const std::string left = encode_utf8(std::vector<uint32_t>(cps.begin(), cps.begin() + (std::ptrdiff_t) i));
+            const std::string right = encode_utf8(std::vector<uint32_t>(cps.begin() + (std::ptrdiff_t) i, cps.end()));
+            if (pieces.count(left) && pieces.count(right)) merges.push_back(left + " " + right);
+        }
+    }
+    m.upgrade_str_array(p + "tokenizer.merges", merges);
+
+    require(m.f32(p + "alignment.penalty") == 0.05f, m, "cohere-transcribe.alignment.penalty is not the 0.05 of Cohere Transcribe 2.0");
+    m.upgrade_f64(p + "alignment.penalty", 0.05);
+    m.upgrade_f32(p + "alignment.norm_eps", 1e-5f);
+
+    m.upgrade_str_array(p + "segment.separators", {".", "?", "!"});
+    m.upgrade_str_array(p + "segment.breaks", {"\u3002", "\uFF1F", "\uFF01"});
+}
+
 }  // namespace
 
-const Layout layout = {"cohere-transcribe", 1,
+const Layout layout = {"cohere-transcribe", 2,
                        "convert it again with reference/cohere-transcribe/convert.py, or download it again from its Hugging "
                        "Face repository",
-                       tensors};
+                       tensors, upgrade};
 
 }  // namespace cohere_transcribe
