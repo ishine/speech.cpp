@@ -96,7 +96,7 @@ irm https://raw.githubusercontent.com/nyosegawa/speech.cpp/main/install.ps1 | ie
 | タスク | モデル | 名前 | 言語 | 得意なこと |
 |---|---|---|---|---|
 | 合成 | [Qwen3-TTS](docs/models/qwen3-tts.md) | `qwen3-tts-0.6b`, `qwen3-tts-1.7b` | de en es fr it ja ko pt ru zh | 名前のある9人の話者、最初の 0.08 秒からの音声。1.7B モデルは話し方の指示に従います |
-| 合成 | [Irodori-TTS](docs/models/irodori-tts.md) | `irodori-tts-mf`, `irodori-tts`, `irodori-tts-large` | ja | 録音の声や、言葉で説明した声で話す日本語 |
+| 合成 | [Irodori-TTS](docs/models/irodori-tts.md) | `irodori-tts-mf`, `irodori-tts`, `irodori-tts-large`, `irodori-tts-v5` | ja | 録音の声や、言葉で説明した声で話す日本語。`irodori-tts-v5` はテキスト中のタグに従い、録音の続きも話す |
 | 合成 | [Drama 3](docs/models/drama3.md) | `drama-3` | 83 言語 | 笑い声などの合図を含む、最大 16 人の話者の場面。20.8 GB。Built with Fish Audio |
 | 認識 | [Qwen3-ASR](docs/models/qwen3-asr.md) | `qwen3-asr-0.6b`, `qwen3-asr-1.7b` | 30 言語 | 言語を自分で判定し、名前や用語の prompt を受け取り、20 分までを一度に認識します |
 | 認識 | [ReazonSpeech](docs/models/reazonspeech.md) | `reazonspeech-v2` | ja | 句読点と時刻つきの日本語。数分の録音もまとめて認識します |
@@ -170,6 +170,7 @@ speech_synthesize(request, on_audio, NULL);   /* on_audio receives the samples a
 | `irodori-tts-mf`, F16 | 0.16 s / 0.12 s | 9.0 / 18 | 6.1% / 6.4% |
 | `irodori-tts`, F16, 16 steps | 0.75 s / 0.52 s | 4.9 / 8.5 | 3.2% / 3.2% |
 | `irodori-tts-large`, Q8_0, 16 steps | 2.2 s / 1.25 s | 1.7 / 3.3 | 5.4% / 5.5% |
+| `irodori-tts-v5`, Q8_0 | 1.22 s / 1.08 s | 2.5 / 3.3 | 2.2% / 2.2% |
 | `drama-3`, Q4_K | 0.28 s / 0.57 s | 1.1 / 0.55 | 1.8% / 2.3% |
 
 認識の CER は、[asr-ja-bench](https://huggingface.co/datasets/third-intelligence/asr-ja-bench)(5つの公開テストセットからなる、23 時間の日本語)で測りました。括弧内は、同じ語の別の表記を正解と認めたときの CER です。レイテンシは、短い発話1つの p50 です。
